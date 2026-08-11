@@ -1,0 +1,9 @@
+{
+  "name": "renewal-analytics-frontend",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "node dev_server.js",
+    "test": "node --test"
+  }
+}

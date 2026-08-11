@@ -1,0 +1,15 @@
+# DEVIATION (T1, see /DEVIATIONS.md): FastAPI/uvicorn could not be
+# installed in the current sandbox — there is no network access to
+# PyPI. Target stack once network access (or a local package mirror)
+# is available:
+#
+# fastapi>=0.115
+# uvicorn[standard]>=0.30
+#
+# For subsequent tickets (T2+), the spec also calls for:
+#
+# pandas>=2.2
+# openpyxl>=3.1
+#
+# Nothing is required to run backend/app.py or its tests today — T1
+# uses only the Python standard library.

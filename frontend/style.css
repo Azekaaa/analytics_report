@@ -1,0 +1,65 @@
+/* Minimal stylesheet, first introduced for T21 — SPEC.md's UI-polish
+   ticket that explicitly requires validation errors to look visually
+   distinct from generic/transient errors. Nothing before this ticket
+   needed real visual styling to satisfy its acceptance criteria. */
+
+body {
+  font-family: system-ui, sans-serif;
+  max-width: 960px;
+  margin: 0 auto;
+  padding: 1rem;
+}
+
+.upload-status {
+  margin-top: 0.5rem;
+}
+
+/* Validation errors (T3/T10's 422 case): the uploaded file itself
+   needs fixing, so this stays prominent and persistent — a bold,
+   bordered banner that doesn't look like it will go away on its own. */
+.upload-status-error-validation {
+  display: block;
+  padding: 0.75rem 1rem;
+  border: 2px solid #dc2626;
+  background: #fef2f2;
+  color: #991b1b;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+/* Generic/transient errors (network failure, 5xx): often just needs a
+   retry, so this is a smaller, less alarming, toast-like pill rather
+   than a full-width banner. */
+.upload-status-error-generic {
+  display: inline-block;
+  padding: 0.4rem 0.75rem;
+  border-radius: 999px;
+  background: #fff7ed;
+  color: #9a3412;
+  border: 1px solid #fdba74;
+  font-size: 0.9rem;
+}
+
+.data-quality-notice {
+  margin: 0.5rem 0;
+  padding: 0.5rem 0.75rem;
+  background: #eff6ff;
+  border: 1px solid #93c5fd;
+  border-radius: 4px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.75rem;
+}
+
+.data-quality-notice button {
+  border: none;
+  background: none;
+  font-size: 1.1rem;
+  cursor: pointer;
+  line-height: 1;
+}
+
+.dashboard-section {
+  margin: 1rem 0;
+}

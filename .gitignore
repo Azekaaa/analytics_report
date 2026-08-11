@@ -1,0 +1,11 @@
+# Uploaded/derived data (the backend stores latest.xlsx / previous.xlsx here at runtime)
+data/*
+!data/.gitkeep
+
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+
+# Node
+node_modules/
