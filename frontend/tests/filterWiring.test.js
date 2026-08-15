@@ -2,8 +2,8 @@
 // shared state and that at least two dependent components (e.g. KPI
 // summary and at-risk table) reflect the change." Uses the REAL shared
 // store (dashboardState.js) and the REAL component functions from
-// KpiSummary.js and AtRiskTable.js — only the network call
-// (`fetchDashboardImpl`) is mocked.
+// KpiSummary.js and AtRiskTable.js — only the local recompute call
+// (`recomputeDashboardImpl`) is mocked.
 
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -32,8 +32,8 @@ const UNFILTERED_PAYLOAD = {
   cleaning_report: {},
 };
 
-// What a real filtered /dashboard response (manager=Mgr1) would look
-// like: only Mgr1's rows remain, everywhere.
+// What a real filtered local recompute (manager=Mgr1) would produce:
+// only Mgr1's rows remain, everywhere.
 const FILTERED_PAYLOAD = {
   kpis: {
     renewal_rate: 0.0,
@@ -60,10 +60,10 @@ test("a filter change updates shared state, and KPI summary + at-risk table both
   assert.equal(kpiBefore.renewalRateText, "50.0%");
   assert.equal(atRiskBefore.length, 2);
 
-  // Apply the filter change (network call mocked; everything else real).
+  // Apply the filter change (local recompute mocked; everything else real).
   const newFilters = { manager: "Mgr1", coach: "", discipline: "", dateFrom: "", dateTo: "" };
   await applyFilterChange(newFilters, {
-    fetchDashboardImpl: async (filters) => {
+    recomputeDashboardImpl: async (filters) => {
       assert.deepEqual(filters, newFilters); // confirms the real filters were passed through
       return FILTERED_PAYLOAD;
     },
@@ -90,7 +90,7 @@ test("a filter change updates shared state, and KPI summary + at-risk table both
 
 test("filterOptions survive a filter change even though the filtered payload's breakdowns are narrower", async () => {
   _resetForTests();
-  // Simulate what UploadPanel would have set on the original upload.
+  // Simulate what the bootstrap script would have set from the embedded data.
   setState({
     status: "loaded",
     payload: UNFILTERED_PAYLOAD,
@@ -100,7 +100,7 @@ test("filterOptions survive a filter change even though the filtered payload's b
 
   await applyFilterChange(
     { manager: "Mgr1", coach: "", discipline: "", dateFrom: "", dateTo: "" },
-    { fetchDashboardImpl: async () => FILTERED_PAYLOAD }
+    { recomputeDashboardImpl: async () => FILTERED_PAYLOAD }
   );
 
   // The filtered response's breakdowns only have Mgr1/CoachA/Yoga, but

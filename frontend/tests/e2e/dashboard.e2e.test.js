@@ -1,18 +1,26 @@
-// Frontend end-to-end test suite — T22, extended in the code review
-// follow-up (Priority 4.10) with drag-and-drop, table sorting, CSV
-// export/download, dismissing DataQualityNotice, and the remaining
-// filter inputs.
+// Frontend end-to-end test suite — originally T22, rewritten for the
+// local-script migration.
 //
-// Unlike every DOM-touching gap documented throughout T12–T21 (all of
-// which relied on dependency injection because no browser was thought
-// to be available), building this ticket turned up that a real Chrome
-// binary (cached by `puppeteer`, under `~/.cache/puppeteer/chrome/`)
-// and the globally-installed `playwright` npm package are BOTH present
-// in this sandbox. This suite uses them together to drive a real
-// browser against the real backend (`backend/app.py`, as a subprocess)
-// and the real frontend dev server (`frontend/dev_server.js`, also as
-// a subprocess) — closing, for the scenarios covered here, the actual
-// DOM-rendering gap every earlier ticket had to leave undertested.
+// LOCAL-SCRIPT MIGRATION: this suite used to spawn a real backend
+// server and a real frontend dev server (proxying between them) and
+// drive a browser against `http://127.0.0.1:<port>`. There's no server
+// architecture left to spin up — this suite now runs the REAL
+// `backend/local/run.py` (as a subprocess, exactly as a real user's
+// `run.bat` would) against a generated fixture, then opens the REAL
+// generated HTML file directly via a `file://` URL, which is the
+// actual, final user experience this project now has.
+//
+// Also removed, per the approved architecture change: the drag-and-
+// drop live-upload scenario. There's no upload UI anymore — changing
+// the input file means replacing it and re-running the script, which
+// this suite exercises via `run.py`'s CLI argument directly (the
+// equivalent action), not a browser interaction.
+//
+// Unlike every DOM-touching gap documented throughout the original
+// T12–T21 (all of which relied on dependency injection because no
+// browser was thought to be available), this sandbox has a real Chrome
+// binary (cached by `puppeteer`) and the globally-installed
+// `playwright` npm package. This suite uses them together.
 //
 // DEVIATION (see /DEVIATIONS.md): the discovery paths below (a
 // globally-installed `playwright`, a puppeteer-cached Chrome binary)
@@ -24,18 +32,10 @@
 // rather than failing — if either is absent, so it degrades safely
 // on a machine without this sandbox's specific paths. Override
 // discovery with `E2E_PLAYWRIGHT_ENTRY` / `E2E_CHROME_PATH` env vars.
-//
-// UPDATED (code review follow-up, Priority 4.10): this suite used to
-// work around the frontend/backend origin mismatch itself, via
-// Playwright's `page.route()` request interception. That workaround is
-// gone — `dev_server.js` now has a real same-origin API proxy (Priority
-// 2), so this suite just points the frontend dev server at the backend
-// via `BACKEND_PORT`, the same way a real user would per the README,
-// and gets genuine end-to-end coverage of that proxy for free.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawn, execFileSync } from "node:child_process";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -94,7 +94,7 @@ if (!E2E_AVAILABLE) {
   await runE2eSuite(chromium);
 }
 
-// --- fixture generation --------------------------------------------------
+// --- fixture generation ----------------------------------------------------
 
 function generateFixtures(fixturesDir) {
   const script = `
@@ -106,7 +106,7 @@ from backend.tests.fixtures.xlsx_builder import build_xlsx
 headers = ["ID", "No", "Client ID", "Дата продажи", "Дата начала", "Дата окончания",
            "Обуч-ся", "Тренер", "Напр-ие", "Ответств-й"]
 
-# Malformed fixture: a duplicate id and a missing client_id, for T21's
+# Malformed fixture: a duplicate id and a missing client_id, for the
 # data-quality notice.
 malformed_rows = [
     [1, 100, "C1", dt.date(2024, 1, 1), dt.date(2024, 1, 1), dt.date(2024, 1, 31),
@@ -119,7 +119,7 @@ malformed_rows = [
 with open(${JSON.stringify(path.join(fixturesDir, "malformed.xlsx"))}, "wb") as f:
     f.write(build_xlsx([headers, *malformed_rows]))
 
-# No-amount fixture: two managers, no Amount column at all — for T13/T14's
+# No-amount fixture: two managers, no Amount column at all — for
 # revenue-unavailable states, and reused for the filter-narrows-table check.
 no_amount_rows = [
     [10, 200, "D1", dt.date(2024, 1, 1), dt.date(2024, 1, 1), dt.date(2024, 1, 31),
@@ -132,8 +132,7 @@ with open(${JSON.stringify(path.join(fixturesDir, "no_amount.xlsx"))}, "wb") as 
 
 # Filter-coverage fixture: distinct coach/discipline/date values per
 # row so coach, discipline, and date-range filters can each be
-# exercised independently (manager filtering is already covered by the
-# no_amount fixture above).
+# exercised independently.
 filter_rows = [
     [20, 300, "F1", dt.date(2024, 1, 1), dt.date(2024, 1, 1), dt.date(2024, 1, 31),
      "Carol Chen", "CoachAlpha", "Yoga", "MgrShared"],
@@ -146,86 +145,93 @@ with open(${JSON.stringify(path.join(fixturesDir, "filters.xlsx"))}, "wb") as f:
   execFileSync("python3", ["-c", script], { cwd: PROJECT_ROOT });
 }
 
-// --- server lifecycle ------------------------------------------------------
+// --- running the real local pipeline (the actual run.bat/run.py path) -----
 
-function waitForHealth(port, timeoutMs = 10000) {
-  const deadline = Date.now() + timeoutMs;
-  return new Promise((resolve, reject) => {
-    const attempt = async () => {
-      try {
-        const response = await fetch(`http://127.0.0.1:${port}/health`);
-        if (response.ok) {
-          resolve();
-          return;
-        }
-      } catch {
-        // not up yet
-      }
-      if (Date.now() > deadline) {
-        reject(new Error(`Server on port ${port} did not become healthy in time`));
-        return;
-      }
-      setTimeout(attempt, 100);
-    };
-    attempt();
-  });
+// Runs the REAL `run.py` as a subprocess against `inputPath`, exactly
+// as a user's `run.bat` would (just with an isolated data dir via
+// `RENEWAL_ANALYTICS_DATA_DIR`, so tests never touch the real project's
+// `data/` folder — see backend/local/run.py's env-var override). Also
+// stubs `webbrowser.open` via a temp sitecustomize-style shim, so this
+// doesn't actually try to launch a browser twice — Playwright opens
+// the resulting file itself, right after.
+function runLocalPipeline(inputPath, dataDir) {
+  const result = execFileSync(
+    "python3",
+    [path.join(PROJECT_ROOT, "run.py"), inputPath],
+    {
+      cwd: PROJECT_ROOT,
+      env: {
+        ...process.env,
+        RENEWAL_ANALYTICS_DATA_DIR: dataDir,
+        // Prevent webbrowser.open from trying to launch a real GUI
+        // browser during the test run (there may be none, and
+        // Playwright will open the file itself right after).
+        BROWSER: "true", // POSIX "true" — a no-op command webbrowser can "launch"
+      },
+      encoding: "utf-8",
+    }
+  );
+  const match = /Dashboard generated: (.+)/.exec(result);
+  if (!match) {
+    throw new Error(`run.py did not report a generated dashboard path. Output:\n${result}`);
+  }
+  return match[1].trim();
 }
 
-function startBackend({ port, dataDir }) {
-  const script = `
-import sys
-sys.path.insert(0, ${JSON.stringify(PROJECT_ROOT)})
-from backend.app import create_server
-import datetime as dt
-srv = create_server(host="127.0.0.1", port=${port}, data_dir=${JSON.stringify(dataDir)}, today=dt.date(2024, 3, 15))
-srv.serve_forever()
-`;
-  return spawn("python3", ["-c", script], { cwd: PROJECT_ROOT, stdio: "ignore" });
+function mktempDir(prefix) {
+  return mkdtempSync(path.join(tmpdir(), prefix));
 }
-
-function startFrontendDevServer({ port, backendPort }) {
-  return spawn("node", ["dev_server.js"], {
-    cwd: FRONTEND_DIR,
-    env: { ...process.env, PORT: String(port), BACKEND_PORT: String(backendPort) },
-    stdio: "ignore",
-  });
-}
-
-// --- suite -----------------------------------------------------------------
 
 async function runE2eSuite(chromium) {
   const fixturesDir = mktempDir("e2e-fixtures-");
   generateFixtures(fixturesDir);
 
-  const backendPort = 8100 + Math.floor(Math.random() * 500);
-  const frontendPort = 8600 + Math.floor(Math.random() * 500);
-  const dataDir = mktempDir("e2e-data-");
-
-  const backendProc = startBackend({ port: backendPort, dataDir });
-  const frontendProc = startFrontendDevServer({ port: frontendPort, backendPort });
   let browser;
 
   try {
-    await Promise.all([waitForHealth(backendPort), waitForStaticServer(frontendPort)]);
     browser = await chromium.launch({ executablePath: chromeExecutable, args: ["--no-sandbox"] });
 
-    await test("initial page load renders only the upload panel (T18 empty state)", async () => {
-      const page = await browser.newPage();
-      await page.goto(`http://127.0.0.1:${frontendPort}/`);
+    await test("the generated dashboard opens from a file:// URL with no network requests at all", async () => {
+      const dataDir = mktempDir("e2e-data-");
+      const outputPath = runLocalPipeline(path.join(fixturesDir, "no_amount.xlsx"), dataDir);
 
-      await page.waitForSelector("#upload-panel");
-      assert.equal(await page.locator("#kpi-summary").count(), 0);
-      assert.equal(await page.locator("#at-risk-table").count(), 0);
-      assert.equal(await page.locator("#filter-bar").count(), 0);
+      const page = await browser.newPage();
+      const requests = [];
+      page.on("request", (req) => requests.push(req.url()));
+
+      await page.goto(`file://${outputPath}`);
+      await page.waitForSelector("#kpi-summary", { timeout: 5000 });
+
+      assert.equal(requests.length, 1);
+      assert.ok(requests[0].startsWith("file://"));
 
       await page.close();
+      rmSync(dataDir, { recursive: true, force: true });
     });
 
-    await test("uploading the malformed fixture surfaces the T21 data-quality notice with real counts", async () => {
-      const page = await browser.newPage();
-      await page.goto(`http://127.0.0.1:${frontendPort}/`);
+    await test("the dashboard is fully populated on first paint — no upload step exists", async () => {
+      const dataDir = mktempDir("e2e-data-");
+      const outputPath = runLocalPipeline(path.join(fixturesDir, "no_amount.xlsx"), dataDir);
 
-      await page.setInputFiles("#upload-file-input", path.join(fixturesDir, "malformed.xlsx"));
+      const page = await browser.newPage();
+      await page.goto(`file://${outputPath}`);
+
+      await page.waitForSelector("#kpi-summary", { timeout: 5000 });
+      assert.equal(await page.locator("#at-risk-table").count(), 1);
+      assert.equal(await page.locator("#filter-bar").count(), 1);
+      const sourceInfoText = await page.locator("#source-info").innerText();
+      assert.ok(sourceInfoText.includes("no_amount.xlsx"), sourceInfoText);
+
+      await page.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    await test("the malformed fixture surfaces the data-quality notice with real counts", async () => {
+      const dataDir = mktempDir("e2e-data-");
+      const outputPath = runLocalPipeline(path.join(fixturesDir, "malformed.xlsx"), dataDir);
+
+      const page = await browser.newPage();
+      await page.goto(`file://${outputPath}`);
       await page.waitForSelector(".data-quality-notice", { timeout: 5000 });
 
       const noticeText = await page.locator(".data-quality-notice").innerText();
@@ -233,13 +239,15 @@ async function runE2eSuite(chromium) {
       assert.ok(noticeText.includes("1 duplicate row skipped"), noticeText);
 
       await page.close();
+      rmSync(dataDir, { recursive: true, force: true });
     });
 
-    await test("uploading the no-amount fixture surfaces revenue-unavailable in KPI summary and revenue chart", async () => {
-      const page = await browser.newPage();
-      await page.goto(`http://127.0.0.1:${frontendPort}/`);
+    await test("the no-amount fixture surfaces revenue-unavailable in KPI summary and revenue chart", async () => {
+      const dataDir = mktempDir("e2e-data-");
+      const outputPath = runLocalPipeline(path.join(fixturesDir, "no_amount.xlsx"), dataDir);
 
-      await page.setInputFiles("#upload-file-input", path.join(fixturesDir, "no_amount.xlsx"));
+      const page = await browser.newPage();
+      await page.goto(`file://${outputPath}`);
       await page.waitForSelector("#kpi-summary .kpi-revenue-unavailable", { timeout: 5000 });
 
       const kpiNote = await page.locator("#kpi-summary .kpi-revenue-unavailable").innerText();
@@ -249,21 +257,24 @@ async function runE2eSuite(chromium) {
       assert.ok(chartNote.includes("Revenue data not available"), chartNote);
 
       await page.close();
+      rmSync(dataDir, { recursive: true, force: true });
     });
 
-    await test("changing the manager filter narrows the rendered at-risk table (T19 + T16)", async () => {
-      const page = await browser.newPage();
-      await page.goto(`http://127.0.0.1:${frontendPort}/`);
+    await test("changing the manager filter narrows the at-risk table via CLIENT-SIDE recompute, no network", async () => {
+      const dataDir = mktempDir("e2e-data-");
+      const outputPath = runLocalPipeline(path.join(fixturesDir, "no_amount.xlsx"), dataDir);
 
-      await page.setInputFiles("#upload-file-input", path.join(fixturesDir, "no_amount.xlsx"));
+      const page = await browser.newPage();
+      const requests = [];
+      page.on("request", (req) => requests.push(req.url()));
+
+      await page.goto(`file://${outputPath}`);
       await page.waitForSelector("#at-risk-table table", { timeout: 5000 });
 
       const beforeRows = await page.locator("#at-risk-table tbody tr").count();
       assert.equal(beforeRows, 2); // both Alice (MgrX) and Bob (MgrY)
 
       await page.selectOption("#filter-manager", "MgrX");
-      // The filter change re-fetches /dashboard; wait for the table to
-      // actually narrow rather than asserting immediately.
       await page.waitForFunction(
         () => document.querySelectorAll("#at-risk-table tbody tr").length === 1,
         { timeout: 5000 }
@@ -273,46 +284,21 @@ async function runE2eSuite(chromium) {
       assert.ok(afterRowText.includes("Alice"), afterRowText);
       assert.ok(!afterRowText.includes("Bob"), afterRowText);
 
-      await page.close();
-    });
-
-    // --- Priority 4.10 additions (code review follow-up) --------------------
-
-    await test("drag-and-drop file upload works via a real DragEvent, not just the file input", async () => {
-      const page = await browser.newPage();
-      await page.goto(`http://127.0.0.1:${frontendPort}/`);
-
-      // Real OS-level drag-and-drop can't be simulated directly in a
-      // headless browser; the standard technique is to put the file on
-      // the hidden file input (a real file read, not fabricated
-      // content), then transfer its FileList into a DataTransfer and
-      // dispatch a real 'drop' DragEvent on the actual dropzone — this
-      // exercises the dropzone's own 'drop' handler in UploadPanel.js,
-      // not the file input's 'change' handler the other tests use.
-      await page.setInputFiles("#upload-file-input", path.join(fixturesDir, "no_amount.xlsx"));
-      await page.evaluate(() => {
-        const fileInput = document.querySelector("#upload-file-input");
-        const dropzone = document.querySelector("#upload-dropzone");
-        const dataTransfer = new DataTransfer();
-        for (const file of fileInput.files) {
-          dataTransfer.items.add(file);
-        }
-        const dropEvent = new DragEvent("drop", { bubbles: true, cancelable: true, dataTransfer });
-        dropzone.dispatchEvent(dropEvent);
-      });
-
-      await page.waitForSelector("#kpi-summary", { timeout: 5000 });
-      const kpiHtml = await page.locator("#kpi-summary").innerHTML();
-      assert.ok(kpiHtml.length > 0);
+      // The critical assertion for this migration: filtering triggered
+      // ZERO network requests — it's the same single file:// load as
+      // before the filter was touched.
+      assert.equal(requests.length, 1);
 
       await page.close();
+      rmSync(dataDir, { recursive: true, force: true });
     });
 
     await test("clicking a column header sorts the at-risk table, ascending then descending", async () => {
-      const page = await browser.newPage();
-      await page.goto(`http://127.0.0.1:${frontendPort}/`);
+      const dataDir = mktempDir("e2e-data-");
+      const outputPath = runLocalPipeline(path.join(fixturesDir, "no_amount.xlsx"), dataDir);
 
-      await page.setInputFiles("#upload-file-input", path.join(fixturesDir, "no_amount.xlsx"));
+      const page = await browser.newPage();
+      await page.goto(`file://${outputPath}`);
       await page.waitForSelector("#at-risk-table table", { timeout: 5000 });
 
       const memberColumnHeader = page.locator('#at-risk-table th[data-column="student_name"]');
@@ -334,13 +320,15 @@ async function runE2eSuite(chromium) {
       assert.ok(firstRowText.includes("Bob"), firstRowText); // descending now
 
       await page.close();
+      rmSync(dataDir, { recursive: true, force: true });
     });
 
     await test("clicking the CSV export button triggers a real browser download with correct content", async () => {
-      const page = await browser.newPage();
-      await page.goto(`http://127.0.0.1:${frontendPort}/`);
+      const dataDir = mktempDir("e2e-data-");
+      const outputPath = runLocalPipeline(path.join(fixturesDir, "no_amount.xlsx"), dataDir);
 
-      await page.setInputFiles("#upload-file-input", path.join(fixturesDir, "no_amount.xlsx"));
+      const page = await browser.newPage();
+      await page.goto(`file://${outputPath}`);
       await page.waitForSelector("#at-risk-export-button", { timeout: 5000 });
 
       const [download] = await Promise.all([
@@ -356,31 +344,34 @@ async function runE2eSuite(chromium) {
       assert.ok(csvContent.includes("Bob Baker"));
 
       await page.close();
+      rmSync(dataDir, { recursive: true, force: true });
     });
 
     await test("dismissing the data-quality notice hides it", async () => {
-      const page = await browser.newPage();
-      await page.goto(`http://127.0.0.1:${frontendPort}/`);
+      const dataDir = mktempDir("e2e-data-");
+      const outputPath = runLocalPipeline(path.join(fixturesDir, "malformed.xlsx"), dataDir);
 
-      await page.setInputFiles("#upload-file-input", path.join(fixturesDir, "malformed.xlsx"));
+      const page = await browser.newPage();
+      await page.goto(`file://${outputPath}`);
       await page.waitForSelector(".data-quality-notice", { timeout: 5000 });
 
       await page.click("#data-quality-dismiss-button");
 
-      await page.waitForFunction(
-        () => document.querySelector(".data-quality-notice") === null,
-        { timeout: 5000 }
-      );
+      await page.waitForFunction(() => document.querySelector(".data-quality-notice") === null, {
+        timeout: 5000,
+      });
       assert.equal(await page.locator(".data-quality-notice").count(), 0);
 
       await page.close();
+      rmSync(dataDir, { recursive: true, force: true });
     });
 
-    await test("the coach filter narrows the at-risk table to a real live-backend result", async () => {
-      const page = await browser.newPage();
-      await page.goto(`http://127.0.0.1:${frontendPort}/`);
+    await test("the coach filter narrows the at-risk table via client-side recompute", async () => {
+      const dataDir = mktempDir("e2e-data-");
+      const outputPath = runLocalPipeline(path.join(fixturesDir, "filters.xlsx"), dataDir);
 
-      await page.setInputFiles("#upload-file-input", path.join(fixturesDir, "filters.xlsx"));
+      const page = await browser.newPage();
+      await page.goto(`file://${outputPath}`);
       await page.waitForSelector("#at-risk-table table", { timeout: 5000 });
       assert.equal(await page.locator("#at-risk-table tbody tr").count(), 2);
 
@@ -393,13 +384,15 @@ async function runE2eSuite(chromium) {
       assert.ok(rowText.includes("Carol"), rowText);
 
       await page.close();
+      rmSync(dataDir, { recursive: true, force: true });
     });
 
-    await test("the discipline filter narrows the at-risk table to a real live-backend result", async () => {
-      const page = await browser.newPage();
-      await page.goto(`http://127.0.0.1:${frontendPort}/`);
+    await test("the discipline filter narrows the at-risk table via client-side recompute", async () => {
+      const dataDir = mktempDir("e2e-data-");
+      const outputPath = runLocalPipeline(path.join(fixturesDir, "filters.xlsx"), dataDir);
 
-      await page.setInputFiles("#upload-file-input", path.join(fixturesDir, "filters.xlsx"));
+      const page = await browser.newPage();
+      await page.goto(`file://${outputPath}`);
       await page.waitForSelector("#at-risk-table table", { timeout: 5000 });
 
       await page.selectOption("#filter-discipline", "Pilates");
@@ -411,13 +404,15 @@ async function runE2eSuite(chromium) {
       assert.ok(rowText.includes("Dave"), rowText);
 
       await page.close();
+      rmSync(dataDir, { recursive: true, force: true });
     });
 
-    await test("the date-range filter narrows the at-risk table to a real live-backend result", async () => {
-      const page = await browser.newPage();
-      await page.goto(`http://127.0.0.1:${frontendPort}/`);
+    await test("the date-range filter narrows the at-risk table via client-side recompute", async () => {
+      const dataDir = mktempDir("e2e-data-");
+      const outputPath = runLocalPipeline(path.join(fixturesDir, "filters.xlsx"), dataDir);
 
-      await page.setInputFiles("#upload-file-input", path.join(fixturesDir, "filters.xlsx"));
+      const page = await browser.newPage();
+      await page.goto(`file://${outputPath}`);
       await page.waitForSelector("#at-risk-table table", { timeout: 5000 });
       assert.equal(await page.locator("#at-risk-table tbody tr").count(), 2);
 
@@ -433,41 +428,34 @@ async function runE2eSuite(chromium) {
       assert.ok(rowText.includes("Carol"), rowText);
 
       await page.close();
+      rmSync(dataDir, { recursive: true, force: true });
+    });
+
+    await test("changing the input file (a new run.py invocation) produces a dashboard reflecting the new file", async () => {
+      const dataDir = mktempDir("e2e-data-");
+      runLocalPipeline(path.join(fixturesDir, "no_amount.xlsx"), dataDir);
+      const secondOutputPath = runLocalPipeline(path.join(fixturesDir, "filters.xlsx"), dataDir);
+
+      const page = await browser.newPage();
+      await page.goto(`file://${secondOutputPath}`);
+      await page.waitForSelector("#at-risk-table table", { timeout: 5000 });
+
+      const tableText = await page.locator("#at-risk-table").innerText();
+      assert.ok(tableText.includes("Carol"), tableText);
+      assert.ok(!tableText.includes("Alice"), tableText); // the old fixture's data is gone
+
+      // And the delta callout reflects a real comparison against the
+      // first run's file (rotated to previous.xlsx).
+      const deltaText = await page.locator("#delta-callout").innerText();
+      assert.ok(!deltaText.includes("No prior upload"), deltaText);
+
+      await page.close();
+      rmSync(dataDir, { recursive: true, force: true });
     });
   } finally {
     if (browser) {
       await browser.close();
     }
-    backendProc.kill();
-    frontendProc.kill();
     rmSync(fixturesDir, { recursive: true, force: true });
-    rmSync(dataDir, { recursive: true, force: true });
   }
-}
-
-function mktempDir(prefix) {
-  return mkdtempSync(path.join(tmpdir(), prefix));
-}
-
-function waitForStaticServer(port, timeoutMs = 10000) {
-  const deadline = Date.now() + timeoutMs;
-  return new Promise((resolve, reject) => {
-    const attempt = async () => {
-      try {
-        const response = await fetch(`http://127.0.0.1:${port}/`);
-        if (response.ok) {
-          resolve();
-          return;
-        }
-      } catch {
-        // not up yet
-      }
-      if (Date.now() > deadline) {
-        reject(new Error(`Frontend static server on port ${port} did not start in time`));
-        return;
-      }
-      setTimeout(attempt, 100);
-    };
-    attempt();
-  });
 }

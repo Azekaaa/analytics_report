@@ -1,5 +1,17 @@
 # Subscription Renewal Analytics — Spec
 
+> **Note on delivery mechanism (added post-implementation — see
+> `DEVIATIONS.md`'s "Local-script migration" section for the full
+> rationale):** §7 below describes a shared-link, drag-and-drop upload
+> UX. Per an explicit, approved architecture change made after this
+> spec's original implementation, the actual delivery mechanism is a
+> local script (`run.bat`/`run.py`) that generates a self-contained
+> HTML dashboard — no server, no shared link, no in-browser upload.
+> Every other functional requirement in this document — data source,
+> renewal logic, status model, metrics, filters, edge cases, day-over-
+> day comparison — is implemented as specified below, unchanged. The
+> rest of this document is preserved exactly as originally provided.
+
 ## 1. Purpose
 
 A web dashboard for a sports centre owner/manager to track subscription

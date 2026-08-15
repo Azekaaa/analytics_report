@@ -1,4 +1,4 @@
-"""Tests for `backend.storage.upload_store` — T9.
+"""Tests for `backend.storage.upload_store`.
 
 Uses a temporary directory via the `data_dir` parameter on every call
 so these tests never touch the project's real `data/` folder.
@@ -86,8 +86,15 @@ class UploadStoreTest(unittest.TestCase):
 
 class UploadStoreConcurrencyTest(unittest.TestCase):
     """CONCURRENCY FIX regression tests (code review follow-up, Priority
-    3.7): the backend runs on `ThreadingHTTPServer`, so concurrent
-    uploads/reads are a real scenario here, not a hypothetical one.
+    3.7) — HISTORICAL CONTEXT: written when the application was an
+    HTTP server on `ThreadingHTTPServer`, where concurrent uploads/reads
+    were a real, frequent scenario. The application is now a local
+    script (`backend/local/run.py`, one short-lived process per run —
+    see `/DEVIATIONS.md`'s "Local-script migration" section), so this
+    exact race is far less likely in normal use. Kept and still run:
+    the underlying guarantee (no torn reads, no interleaved rotation)
+    is harmless to keep and would still matter if `upload_store`'s
+    functions were ever called concurrently by some other automation.
     """
 
     def setUp(self) -> None:

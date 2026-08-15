@@ -6,20 +6,25 @@
 // `mountAtRiskTable`'s click handling touches real DOM.
 //
 // Filtering to at-risk statuses is done here too, even though the
-// backend's `at_risk` payload (T10/T11) is already filtered — the
+// currently-displayed `at_risk` payload is already filtered — the
 // ticket explicitly requires "shows only Blue/Orange/Red bucket rows",
 // and that's directly testable at this layer without relying on the
 // payload already having the right shape.
 //
-// T20: the export button's fetch (`fetchAtRiskExportCsv`, client.js)
-// and its actual browser download (`triggerBrowserDownload`, below)
-// are both injectable in `exportAtRiskCsv` — the same DI pattern used
-// throughout this project — which is also literally what the ticket's
-// own acceptance criterion asks for: "verified via mocked fetch and
-// download trigger in tests."
+// LOCAL-SCRIPT MIGRATION: CSV export used to fetch a fresh CSV from the
+// backend with the active filters. There's no server now — it builds
+// the CSV locally, from whatever `state.payload.at_risk` is currently
+// displayed (already correctly filtered, since FilterBar.js already
+// recomputed it) via `frontend/src/aggregation.js`'s
+// `atRiskRowsToCsv` (a straight port of the same backend logic,
+// formula-injection sanitization included). The actual browser
+// download (`triggerBrowserDownload`) is unchanged — same DI pattern,
+// which is also literally what the ticket's own acceptance criterion
+// asked for: "verified via mocked fetch and download trigger in
+// tests" (now "mocked CSV builder", same idea).
 //
 // SECURITY FIX (code review follow-up): `student_name`/`discipline`/
-// `coach`/`manager` come straight from the uploaded .xlsx file and are
+// `coach`/`manager` come straight from the processed .xlsx file and are
 // rendered via `innerHTML` — previously with NO escaping, a stored XSS
 // (SPEC.md §7's shared no-auth link means this would execute for every
 // viewer). Every such field is now passed through `escapeHtml` before
@@ -30,7 +35,7 @@
 // in KpiSummary.js/StatusBreakdownChart.js) — now imported from
 // `frontend/src/constants/status.js`, the single source of truth.
 
-import { fetchAtRiskExportCsv } from "../api/client.js";
+import { atRiskRowsToCsv } from "../aggregation.js";
 import { getState, subscribe } from "../state/dashboardState.js";
 import { escapeHtml } from "../utils/html.js";
 import { AT_RISK_STATUSES, STATUS_COLORS, STATUS_LABELS } from "../constants/status.js";
@@ -107,16 +112,28 @@ function triggerBrowserDownload(blob, filename) {
   URL.revokeObjectURL(url);
 }
 
-// Core export flow: fetch the CSV with the currently active filters,
-// then trigger a browser download. `deps` exists so tests can inject a
-// mocked `fetchAtRiskExportImpl`/`triggerDownloadImpl` instead of
-// hitting the real network or a real `<a>` click — same DI pattern as
-// `handleFileSelected` (T12) and `applyFilterChange` (T19).
-export async function exportAtRiskCsv(filters, deps = {}) {
-  const fetchAtRiskExportImpl = deps.fetchAtRiskExportImpl || fetchAtRiskExportCsv;
+// Builds the CSV from whatever `at_risk` list is currently in shared
+// state — already correctly filtered, since FilterBar.js's recompute
+// already narrowed it. `deps.getStateImpl` exists purely for testing
+// without touching the real store.
+export function buildAtRiskCsvFromState(deps = {}) {
+  const getStateImpl = deps.getStateImpl || getState;
+  const state = getStateImpl();
+  const atRisk = state.payload ? state.payload.at_risk : [];
+  return atRiskRowsToCsv(atRisk || []);
+}
+
+// Core export flow: build the CSV locally, then trigger a browser
+// download. `deps` exists so tests can inject a mocked `buildCsvImpl`/
+// `triggerDownloadImpl` instead of touching the real store or a real
+// `<a>` click — same DI pattern as `handleFileSelected` (T12) and
+// `applyFilterChange` (T19).
+export async function exportAtRiskCsv(deps = {}) {
+  const buildCsvImpl = deps.buildCsvImpl || (() => buildAtRiskCsvFromState());
   const triggerDownloadImpl = deps.triggerDownloadImpl || triggerBrowserDownload;
 
-  const blob = await fetchAtRiskExportImpl(filters);
+  const csvText = buildCsvImpl();
+  const blob = new Blob([csvText], { type: "text/csv;charset=utf-8;" });
   triggerDownloadImpl(blob, EXPORT_FILENAME);
 }
 
@@ -155,7 +172,7 @@ export function renderAtRiskTableHtml(rows, sortState = null) {
   const atRiskRows = filterAtRiskRows(rows);
 
   if (atRiskRows.length === 0) {
-    // Still offer the export button here — the backend (T11) returns a
+    // Still offer the export button here — atRiskRowsToCsv returns a
     // valid header-only CSV for "no matching rows", not an error, so
     // there's no reason to hide the button just because the table is
     // empty right now.
@@ -188,7 +205,7 @@ export function mountAtRiskTable(container) {
   container.addEventListener("click", (event) => {
     const exportButton = event.target.closest("#at-risk-export-button");
     if (exportButton) {
-      exportAtRiskCsv(getState().activeFilters);
+      exportAtRiskCsv();
       return;
     }
 

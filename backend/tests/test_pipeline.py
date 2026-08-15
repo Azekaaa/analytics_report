@@ -1,4 +1,6 @@
-"""Tests for `backend.api.pipeline` — T10 supporting code."""
+"""Tests for `backend.api.pipeline` — shared pipeline glue, now called
+directly by `backend/local/run.py` instead of an HTTP layer.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +11,6 @@ from backend.api.pipeline import (
     ColumnValidationError,
     CorruptUploadError,
     build_dashboard_payload,
-    parse_filters,
     process_previous_upload_safely,
     process_upload_bytes,
 )
@@ -42,27 +43,6 @@ class ProcessUploadBytesTest(unittest.TestCase):
             process_upload_bytes(xlsx_bytes, today=dt.date(2024, 3, 15))
 
         self.assertIn("Дата окончания", ctx.exception.missing_columns)
-
-
-class ParseFiltersTest(unittest.TestCase):
-    def test_parses_manager_coach_discipline(self) -> None:
-        filters = parse_filters({"manager": "Mgr1", "coach": "CoachA", "discipline": "Yoga"})
-
-        self.assertEqual(filters, {"manager": "Mgr1", "coach": "CoachA", "discipline": "Yoga"})
-
-    def test_parses_valid_date_range(self) -> None:
-        filters = parse_filters({"date_from": "2024-01-01", "date_to": "2024-01-31"})
-
-        self.assertEqual(filters["date_from"], dt.date(2024, 1, 1))
-        self.assertEqual(filters["date_to"], dt.date(2024, 1, 31))
-
-    def test_malformed_date_is_ignored_not_an_error(self) -> None:
-        filters = parse_filters({"date_from": "not-a-date"})
-
-        self.assertNotIn("date_from", filters)
-
-    def test_empty_query_returns_empty_filters(self) -> None:
-        self.assertEqual(parse_filters({}), {})
 
 
 class BuildDashboardPayloadTest(unittest.TestCase):

@@ -17,6 +17,7 @@ test("initial state is idle with no payload/error and empty filters", () => {
     status: "idle",
     payload: null,
     error: null,
+    sourceInfo: null,
     filterOptions: { managers: [], coaches: [], disciplines: [] },
     activeFilters: DEFAULT_FILTERS,
   });

@@ -55,7 +55,7 @@ function makeFakeHarness(ids, initialState) {
 }
 
 const ALL_IDS = [
-  "upload-panel",
+  "source-info",
   "data-quality-notice",
   "filter-bar",
   "kpi-summary",
@@ -71,15 +71,15 @@ const ALL_IDS = [
 
 // --- computeVisibleSectionIds: pure, no DOM/injection needed -----------
 
-test("computeVisibleSectionIds returns only upload-panel when there is no payload", () => {
+test("computeVisibleSectionIds returns only source-info when there is no payload", () => {
   assert.deepEqual(computeVisibleSectionIds({ status: "idle", payload: null, error: null }), [
-    "upload-panel",
+    "source-info",
   ]);
 });
 
 test("computeVisibleSectionIds is safe with a completely missing state", () => {
-  assert.deepEqual(computeVisibleSectionIds(null), ["upload-panel"]);
-  assert.deepEqual(computeVisibleSectionIds(undefined), ["upload-panel"]);
+  assert.deepEqual(computeVisibleSectionIds(null), ["source-info"]);
+  assert.deepEqual(computeVisibleSectionIds(undefined), ["source-info"]);
 });
 
 test("computeVisibleSectionIds returns every section once a payload exists", () => {
@@ -89,12 +89,12 @@ test("computeVisibleSectionIds returns every section once a payload exists", () 
 
 // --- acceptance criterion 1: empty state renders only the upload panel --
 
-test("empty state mounts only the upload-panel section, nothing else present", () => {
+test("empty state mounts only the source-info section, nothing else present", () => {
   const harness = makeFakeHarness(ALL_IDS, { status: "idle", payload: null, error: null });
 
   mountDashboard({}, harness);
 
-  assert.deepEqual(harness.calls.map((c) => c.id), ["upload-panel"]);
+  assert.deepEqual(harness.calls.map((c) => c.id), ["source-info"]);
 });
 
 // --- acceptance criterion 2: populated state renders all sections, in order --
@@ -124,22 +124,22 @@ test("transitioning from empty to populated mounts the remaining sections withou
   const harness = makeFakeHarness(ALL_IDS, { status: "idle", payload: null, error: null });
 
   mountDashboard({}, harness);
-  assert.deepEqual(harness.calls.map((c) => c.id), ["upload-panel"]);
+  assert.deepEqual(harness.calls.map((c) => c.id), ["source-info"]);
 
   harness.triggerStateChange({ status: "loaded", payload: { kpis: {} }, error: null });
 
   assert.deepEqual(harness.calls.map((c) => c.id), ALL_IDS);
 });
 
-test("upload-panel is not re-mounted a second time after the transition", () => {
+test("source-info is not re-mounted a second time after the transition", () => {
   const harness = makeFakeHarness(ALL_IDS, { status: "idle", payload: null, error: null });
 
   mountDashboard({}, harness);
   harness.triggerStateChange({ status: "loaded", payload: { kpis: {} }, error: null });
   harness.triggerStateChange({ status: "loaded", payload: { kpis: { updated: true } }, error: null });
 
-  const uploadPanelCalls = harness.calls.filter((c) => c.id === "upload-panel");
-  assert.equal(uploadPanelCalls.length, 1);
+  const sourceInfoCalls = harness.calls.filter((c) => c.id === "source-info");
+  assert.equal(sourceInfoCalls.length, 1);
 });
 
 test("a payload that arrives already on first render (no prior idle state) still mounts everything", () => {

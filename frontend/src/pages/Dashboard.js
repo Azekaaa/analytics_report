@@ -1,6 +1,8 @@
-// Dashboard page composition & layout — T18.
+// Dashboard page composition & layout — T18, adapted for the
+// local-script migration.
 //
-// Assembles the individually-built components (T12's UploadPanel, T21's
+// Assembles the individually-built components (SourceInfo — replaces
+// T12's UploadPanel, see that file's docstring — T21's
 // DataQualityNotice, T19's FilterBar, T13's KpiSummary, T14's trend
 // charts, T15's breakdown charts, T16's AtRiskTable, T17's
 // DeltaCallout) into one page, per SPEC.md §7 step 3: KPI summary,
@@ -8,17 +10,18 @@
 // headline numbers per SPEC.md §6), then the trend charts, then the
 // breakdown charts (status bucket, then one per dimension —
 // manager/coach/discipline, per SPEC.md §5's three separate
-// breakdowns), then the at-risk table. The data-quality notice sits
-// right after the upload panel (what happened with your upload, before
-// anything else), and the filter bar after that, since SPEC.md §5 says
-// filters apply across every view that follows it.
+// breakdowns), then the at-risk table. The source-info line sits right
+// after at the top (what was processed, before anything else), and the
+// filter bar after that, since SPEC.md §5 says filters apply across
+// every view that follows it.
 //
-// The upload panel stays visible in both the empty and populated
-// states (not just before data arrives) — SPEC.md doesn't say the
-// upload control should disappear once data loads, and letting a
-// manager upload a newer file without a page reload is clearly useful,
-// consistent with T9's storage design already supporting repeated
-// uploads.
+// LOCAL-SCRIPT MIGRATION: the generated page's bootstrap script embeds
+// the dashboard payload and calls `setState`/`setRawData` BEFORE
+// `mountDashboard` ever runs — there's no more "waiting for an upload"
+// state, since there's no upload; the data is already on the page. The
+// `state.payload` empty-state branch below is now a defensive fallback
+// (e.g. if the embedded JSON somehow failed to parse) rather than a
+// real day-to-day UX state.
 //
 // DEVIATION (see /DEVIATIONS.md) — a bigger one than T12–T17's, worth
 // calling out on its own: this is the first ticket where the acceptance
@@ -38,7 +41,7 @@
 // T12–T17, not a new one.
 
 import { getState, subscribe } from "../state/dashboardState.js";
-import { mountUploadPanel } from "../components/UploadPanel.js";
+import { mountSourceInfo } from "../components/SourceInfo.js";
 import { mountDataQualityNotice } from "../components/DataQualityNotice.js";
 import { mountFilterBar } from "../components/FilterBar.js";
 import { mountKpiSummary } from "../components/KpiSummary.js";
@@ -52,7 +55,7 @@ import { mountAtRiskTable } from "../components/AtRiskTable.js";
 // Declared once, in display order, so both the "what's visible" logic
 // and the "what gets mounted" logic read from the same source of truth.
 export const DEFAULT_SECTIONS = [
-  { id: "upload-panel", mount: (el) => mountUploadPanel(el) },
+  { id: "source-info", mount: (el) => mountSourceInfo(el) },
   { id: "data-quality-notice", mount: (el) => mountDataQualityNotice(el) },
   { id: "filter-bar", mount: (el) => mountFilterBar(el) },
   { id: "kpi-summary", mount: (el) => mountKpiSummary(el) },
@@ -69,14 +72,14 @@ export const DEFAULT_SECTIONS = [
 const ALL_SECTION_IDS = DEFAULT_SECTIONS.map((section) => section.id);
 
 // Pure decision logic — no DOM, no injection needed. Given the current
-// app state, which section ids should be visible right now? Before any
-// upload (`state.payload` is falsy), only the upload panel — per
-// SPEC.md §7 steps 1–2, and directly matching T18's acceptance
-// criterion that no other component is present in that state, not
-// merely hidden.
+// app state, which section ids should be visible right now? If
+// `state.payload` is somehow still falsy (the embedded data failed to
+// load — should not happen in normal operation, since the bootstrap
+// script sets it before mounting), show only the source-info line
+// rather than a broken half-page of components with nothing to render.
 export function computeVisibleSectionIds(state) {
   if (!state || !state.payload) {
-    return ["upload-panel"];
+    return ["source-info"];
   }
   return ALL_SECTION_IDS;
 }
@@ -94,11 +97,9 @@ function defaultEnsureSlot(rootContainer, id) {
 
 // Mounts each section's slot into `rootContainer`, lazily: a section is
 // only ever created and mounted the first time it becomes visible, and
-// never re-mounted or removed afterward — once a real dashboard payload
-// exists, it stays displayed even if a later re-upload attempt fails
-// (T12's error handling already never clears `payload` on a failed
-// upload, only `status`/`error`), so there is no "populated -> empty"
-// transition to handle here.
+// never re-mounted or removed afterward. In normal operation the
+// embedded payload is present from the very first render, so every
+// section mounts immediately, once, on page load.
 export function mountDashboard(rootContainer, options = {}) {
   const sections = options.sections || DEFAULT_SECTIONS;
   const ensureSlot = options.ensureSlot || defaultEnsureSlot;

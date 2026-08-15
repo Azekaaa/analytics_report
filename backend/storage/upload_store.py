@@ -1,27 +1,29 @@
-"""Previous-upload storage — T9.
+"""Previous-upload storage.
 
 Persists the most recent upload to disk (no database) so day-over-day
 deltas (`backend.domain.delta`) can be computed against it. Keeps
 exactly two files: `latest.xlsx` (the current upload) and
 `previous.xlsx` (whatever was `latest.xlsx` immediately before it).
 
-On each new upload, the caller (T10) must call
-`promote_current_to_previous()` *before* `save_current_upload(new_bytes)`
-— in that order, so today's about-to-be-overwritten `latest.xlsx`
-becomes tomorrow's comparison baseline rather than being lost.
-`record_new_upload()` below does both steps together in the correct
-order, as a convenience: it's not one of T9's three explicitly named
-functions, but composing them correctly is trivial and removes an easy
-ordering mistake for callers.
+CURRENT CALLER: `backend/local/run.py`'s `generate_dashboard()`, once
+per script invocation — see that function's docstring for the exact
+ordering it relies on. `record_new_upload()` below does the two-step
+promote-then-save sequence together, as a convenience, so a caller
+can't get the ordering wrong: promote *before* save, so today's
+about-to-be-overwritten `latest.xlsx` becomes the next run's
+comparison baseline rather than being lost.
 
 Testability: every function accepts an optional `data_dir` keyword
 (defaulting to this module's `DATA_DIR`, the project's gitignored
 `data/` folder) so tests can point at a temporary directory instead of
 touching real upload state.
 
-CONCURRENCY FIX (code review follow-up, Priority 3.7): the backend runs
-on `ThreadingHTTPServer`, so two uploads — or an upload racing a
-`GET /dashboard` read — can genuinely happen at the same time. Two
+CONCURRENCY FIX (code review follow-up, Priority 3.7) — HISTORICAL
+CONTEXT, still fully in effect: this fix predates the local-script
+migration (see `/DEVIATIONS.md`'s "Local-script migration" section).
+At the time, the application was an HTTP server running on
+`ThreadingHTTPServer`, so two uploads — or an upload racing a
+`GET /dashboard` read — could genuinely happen at the same time. Two
 problems existed before this fix:
 
 1. `save_current_upload` wrote directly to `latest.xlsx` with a plain
@@ -36,7 +38,14 @@ problems existed before this fix:
 
 Both are fixed by (a) writing via a temp-file-then-atomic-rename
 (`_atomic_write`) and (b) one reentrant lock per `data_dir`, held
-across every read and write in this module.
+across every read and write in this module. CURRENT RELEVANCE: each
+`run.py` invocation is a single, short-lived process now, not a
+long-running server handling concurrent requests, so the specific race
+this fix targeted no longer arises in normal use. The fix is kept
+as-is regardless — it's harmless, adds no meaningful complexity, and
+would still matter if this module were ever called from more than one
+place concurrently (e.g. some other automation invoking `run.py`
+programmatically).
 """
 
 from __future__ import annotations
@@ -129,12 +138,18 @@ def load_previous_upload(data_dir: Path | str | None = None) -> bytes | None:
 def load_latest_upload(data_dir: Path | str | None = None) -> bytes | None:
     """Return `latest.xlsx`'s bytes, or `None` if no upload exists yet.
 
-    Added while implementing T10 — flagged as a follow-up when T9 was
-    built. `GET /dashboard` needs to recompute from the latest upload
-    without a new file being sent, and `POST /upload` needs to read
-    "yesterday's" `latest.xlsx` *before* it gets rotated to
-    `previous.xlsx`, to use as the correct delta baseline for the
-    upload that's about to replace it.
+    CURRENT USE: `backend/local/run.py`'s `generate_dashboard()` calls
+    this to read "the previous run's" `latest.xlsx` *before* it gets
+    rotated to `previous.xlsx`, to use as the correct delta baseline
+    for the file about to replace it.
+
+    HISTORICAL CONTEXT: added for the same reason during the original
+    HTTP-server-era implementation — `GET /dashboard` needed to
+    recompute from the latest upload without a new file being sent,
+    and `POST /upload` needed this same "read before rotate" ordering.
+    Both HTTP endpoints are gone (see `/DEVIATIONS.md`'s "Local-script
+    migration" section); the ordering requirement itself carried over
+    unchanged to `run.py`.
     """
     with _lock_for(data_dir):
         latest_path = _latest_path(data_dir)

@@ -10,17 +10,145 @@ explicit instructions: stdlib-only substitutes, no CDNs, no pretending
 unavailable packages are installed, and structure kept close to the spec
 so migrating later is a swap, not a rewrite.
 
+## Local-script migration (post-implementation architecture change)
+
+After the initial implementation (T1–T22 below) and a security/
+robustness review, the application's architecture was deliberately
+changed at the user's explicit request: from an HTTP server (a
+`ThreadingHTTPServer` backend + a browser SPA talking to it over
+`fetch()`) to a standalone local script that generates one
+self-contained HTML file and opens it via `file://` — no server, no
+socket, no localhost port, no network access at runtime, at any point.
+This section documents that change; the T1–T22 sections below describe
+the (now superseded, but historically accurate) HTTP-era decisions.
+
+**What was removed entirely**: `backend/app.py` (the stdlib HTTP
+server), `backend/api/routes.py`/`multipart.py`/`http_types.py` (HTTP
+request/response handling), `frontend/dev_server.js` (the static file
+server + API proxy), `frontend/src/api/client.js` (`fetch()` wrappers),
+`frontend/index.html`/`src/app.js` (the dev-mode page shell), and
+`frontend/src/components/UploadPanel.js` (interactive drag-and-drop
+upload — see below).
+
+**What needed zero changes**: everything under `backend/parsing/` and
+`backend/domain/`, plus `backend/api/pipeline.py`'s
+`process_upload_bytes`/`process_previous_upload_safely`/
+`build_dashboard_payload` and `backend/storage/upload_store.py` in
+full. All of this was already fully decoupled from HTTP — it takes
+bytes/rows in and returns data out — so `backend/local/run.py` calls
+it directly, the exact same way `backend/api/routes.py` used to. This
+is the majority of the actual business logic and test suite; see
+`backend/tests/`'s file list for how much of it is untouched.
+
+**Bundling**: the frontend's ES modules (`import`/`export`) can't be
+loaded from a `file://` URL in Chrome — cross-file module fetches are
+blocked by CORS for the `file:` scheme, and there is still no
+Vite/webpack/esbuild available to properly bundle them (same no-network
+constraint as everything else in this file). `backend/local/html_generator.py`'s
+`bundle_js()` does the minimum viable thing instead: concatenate the
+source files (unchanged) in dependency order, stripping `import`/
+`export` syntax with a small, targeted line-based transform — verified
+safe before writing it, by checking that every file in this project
+uses single-line imports and `export function`/`export const`/
+`export async function` (true for all of them), and that no two files'
+top-level declarations share a name (also true, checked directly). See
+that file's own docstring for the full reasoning.
+
+**XSS in the generated HTML** (a new attack surface this architecture
+introduced, found and fixed before shipping): embedding the processed
+rows as JSON directly in the page means a malicious cell value
+containing a literal `</script>` could prematurely close the
+`<script type="application/json">` tag it's embedded in and let
+arbitrary HTML execute — a different vector from the already-existing
+`innerHTML`/`escapeHtml()` XSS protection, which still applies
+separately and unchanged. `safe_json_embed` neutralizes this by
+escaping `</` as `<\/` in the JSON output (a valid JSON escape for `/`,
+so it round-trips correctly through `JS.parse`), the standard mitigation
+for this class of issue.
+
+**Live in-browser upload/re-upload was removed, by design, with
+explicit approval.** A static `file://` page cannot invoke Python —
+there's no way to re-parse a different `.xlsx` file without either (a)
+re-running the script, or (b) porting the entire parsing pipeline
+(`backend/parsing/excel_reader.py`'s zip/XML handling, schema mapping,
+cleaning, cancellation, renewal, status classification — not just
+aggregation) to JavaScript. Option (b) was considered and explicitly
+rejected: it would duplicate far more logic than this single
+interaction is worth, and contradicts the requested architecture's own
+instruction that "Python should read and process the XLSX file
+locally." Changing the input file is now: replace it at the input path
+(or pass a new path as a CLI argument), then re-run `run.bat` — see
+`frontend/src/components/SourceInfo.js`, which replaced the old upload
+panel with a plain "here's what was processed and when" display.
+
+**Client-side aggregation is a deliberate, documented duplication.**
+Filtering must still update every dependent view instantly (SPEC.md
+§5), but there's no server to re-fetch a filtered view from anymore.
+`frontend/src/aggregation.js` is a straight port of
+`backend/domain/aggregation.py` + `at_risk.py`'s list-builder +
+`delta.py`'s `compute_delta`, running entirely in the browser against
+the raw processed rows embedded in the page. The dashboard's *initial*
+(unfiltered) view is still driven by the original, well-tested Python
+implementation (embedded as `initial_payload` alongside the raw rows —
+see `html_generator.py`'s `generate_html`) — the JS port is only
+exercised once a filter is actually touched. To guard against the two
+implementations drifting apart, `frontend/tests/aggregation.test.js`
+uses fixtures mirrored directly from the Python test suite and checks
+for exact numeric parity, not just "doesn't crash."
+
+**Storage semantics are unchanged, only the trigger changed.**
+`data/latest.xlsx`/`data/previous.xlsx` still exist, still rotate the
+same way (`backend/storage/upload_store.py`, untouched), and still
+drive the same day-over-day delta computation. The only difference:
+rotation used to happen on each `POST /upload`; it now happens on each
+`run.py` invocation, in the same order (peek at the current
+`latest.xlsx` as the delta baseline, validate the new file, only then
+rotate storage) as the original HTTP handler used.
+
+**CSV export moved client-side.** The at-risk CSV (with its formula-
+injection sanitization — see the code review's `SECURITY FIX` history
+in the T1–T22 sections below) is now built entirely in the browser via
+`frontend/src/aggregation.js`'s `atRiskRowsToCsv`/`sanitizeCsvCell`
+(a straight port of `backend/domain/at_risk.py`'s equivalents) and
+downloaded via the same `Blob` + `<a download>` mechanism the app
+already used — no server round-trip needed, since the data to export
+is already in the page.
+
+**Testing**: `backend/tests/test_e2e.py` (hand-computed synthetic-
+fixture pipeline correctness) and most of the backend test suite needed
+no changes at all — they were already testing HTTP-agnostic functions
+directly. `backend/tests/test_local_run.py` is new, covering the CLI
+orchestration layer itself (path resolution, error messages, storage
+rotation, HTML generation) that replaced `backend/api/routes.py`.
+`backend/tests/test_robustness.py` (HTTP-transport-specific: malformed
+`Content-Length`, oversized-request-body 413s) was removed outright —
+there's no HTTP transport left for those tests to exercise, and the
+underlying concerns that still apply (corrupt-file handling, zip-bomb
+protection) remain covered by `test_local_run.py`/`test_pipeline.py`/
+`test_excel_reader.py`. `frontend/tests/e2e/dashboard.e2e.test.js` was
+rewritten to run the real `run.py` as a subprocess (exactly as
+`run.bat` would) and drive a real browser against the real generated
+`file://` HTML — closer to the actual end-user experience than the
+previous two-server setup ever was, and confirms, via a direct request-
+count assertion, that filtering triggers zero network requests.
+
 ## T1 — Project scaffolding
+
+> **Status note:** most of this section describes files that were
+> later removed entirely by the local-script migration (see that
+> section above). Rows below are marked `[REMOVED]` where the "Where"
+> column's file no longer exists — kept here as historical record of
+> the original decision, not as a current file-location reference.
 
 | Spec'd | Used instead | Where | Why it's a contained swap |
 |---|---|---|---|
-| FastAPI app, `@app.get(...)` | `http.server.ThreadingHTTPServer` dispatching to plain functions | `backend/app.py` (transport) + `backend/api/routes.py` (handlers) | Handlers return `(status_code, dict)` and know nothing about HTTP transport. Migrating means rewriting `app.py`'s dispatch loop and decorating the existing functions in `routes.py` with `@app.get(...)` — the handler bodies don't change. |
-| `uvicorn` serving the app | `python3 -m backend.app` | `backend/app.py` | Same entry-point shape (`run()`/`__main__`); just a different server underneath. |
-| pytest | `unittest` | `backend/tests/test_health.py` | Test bodies use `unittest.TestCase` instead of bare functions/fixtures; assertions are equivalent. Spins the server up on `127.0.0.1:0` (ephemeral loopback port) — no external network needed to test. |
-| React app via Vite | Plain HTML + vanilla ES modules, no bundler | `frontend/index.html`, `frontend/src/app.js` | No JSX, no component tree — `app.js` is a single module with a `mount()` function. `frontend/src/api/client.js` is already at the path T12 expects, so later tickets extend it rather than relocating it. |
-| Vite dev server | Minimal stdlib Node static file server, extended with a same-origin API proxy | `frontend/dev_server.js` | Serves the same directory a Vite `dist`/dev server would; no hot reload, no bundling (there's nothing to bundle — no JSX, no bare imports). **Updated in post-implementation review:** initially served static files only, which meant the app didn't actually work end-to-end when run per the README (the frontend's relative API calls resolved against this server's own origin, which had no backend routes). Fixed by proxying `/health`, `/upload`, `/dashboard`, `/at-risk/export` straight through to the real backend via direct request piping — this is also why no CORS handling was added to the backend anywhere: every request already flows through one origin (this dev server, or an equivalent reverse proxy in a real deployment), so there's no scenario in this architecture where a genuinely cross-origin browser request is needed. |
-| JS component-test library (implied by later tickets: Jest/RTL) | Node's built-in `node:test` + `node:assert` | `frontend/tests/client.test.js` | Test syntax differs (`test(...)`, `assert.equal`) but coverage intent is the same. |
-| CDN script tags for React/ReactDOM | **Not used at all** | — | Explicitly disallowed for this pass. Confirmed React 19 doesn't ship a UMD build that could be loaded via `<script>` without a bundler or import map anyway, so a local-file equivalent wasn't viable either — reinforces the choice to skip React entirely for now rather than half-support it. |
+| FastAPI app, `@app.get(...)` | `http.server.ThreadingHTTPServer` dispatching to plain functions | `backend/app.py` + `backend/api/routes.py` `[REMOVED — see "Local-script migration"]` | Handlers returned `(status_code, dict)` and knew nothing about HTTP transport — which is exactly why, when the architecture changed, `backend/api/pipeline.py`'s handler-adjacent functions needed zero changes and `backend/local/run.py` could just call them directly. |
+| `uvicorn` serving the app | `python3 -m backend.app` | `backend/app.py` `[REMOVED]` | Same entry-point shape (`run()`/`__main__`) carried forward into `run.py`/`run.bat`; just a different mechanism (a CLI script, not a server) underneath now. |
+| pytest | `unittest` | `backend/tests/test_health.py` `[REMOVED — the /health endpoint no longer exists]` | Test bodies used `unittest.TestCase` instead of bare functions/fixtures; assertions were equivalent. `unittest` itself is still used throughout the current test suite — only this specific HTTP-endpoint test is gone. |
+| React app via Vite | Plain HTML + vanilla ES modules, no bundler | `frontend/index.html`, `frontend/src/app.js` `[REMOVED]`; `frontend/src/api/client.js` `[REMOVED]` | No JSX, no component tree. Superseded by `backend/local/html_generator.py`'s bundling (concatenates the still-current `frontend/src/` component files into one inline script) — see "Local-script migration" above. |
+| Vite dev server | Minimal stdlib Node static file server, extended with a same-origin API proxy | `frontend/dev_server.js` `[REMOVED]` | **Historical, in full:** this server originally just served static files, which meant the app didn't actually work end-to-end when run per the README (the frontend's relative API calls resolved against this server's own origin, which had no backend routes) — fixed at the time by adding a same-origin proxy for `/health`/`/upload`/`/dashboard`/`/at-risk/export`. Both the bug and the fix are moot now: the local-script migration removed the HTTP layer this proxy pointed at, and `dev_server.js` itself along with it. There is no dev server of any kind in the current architecture. |
+| JS component-test library (implied by later tickets: Jest/RTL) | Node's built-in `node:test` + `node:assert` | `frontend/tests/client.test.js` `[REMOVED — client.js itself is gone]` | Test syntax differed (`test(...)`, `assert.equal`) but coverage intent was the same. `node:test`/`node:assert` are still used throughout the current frontend test suite. |
+| CDN script tags for React/ReactDOM | **Not used at all** | — | Explicitly disallowed for this pass. Confirmed React 19 doesn't ship a UMD build that could be loaded via `<script>` without a bundler or import map anyway, so a local-file equivalent wasn't viable either — reinforces the choice to skip React entirely for now rather than half-support it. Still true, unaffected by the later architecture change. |
 
 ## T2 — Excel file parsing (raw row extraction)
 
@@ -57,10 +185,10 @@ small trusted team, low-sensitivity data), but worth swapping to
 
 | Spec'd | Used instead | Where | Why it's a contained swap |
 |---|---|---|---|
-| React component (`UploadPanel.jsx`) | Plain JS module exporting `mountUploadPanel(container)`, plus DOM-free helper functions | `frontend/src/components/UploadPanel.js` | Same file location/name T12 specifies, `.js` instead of `.jsx` (no JSX without a bundler). Logic (`isXlsxFile`, `describeUploadError`, `handleFileSelected`, `renderStatus`) is deliberately DOM-free so it's unit-testable under Node; only `mountUploadPanel` touches real DOM APIs, and it hasn't been exercised by an automated test here (no jsdom) — see "what could not be verified" below. |
+| React component (`UploadPanel.jsx`) | Plain JS module exporting `mountUploadPanel(container)`, plus DOM-free helper functions | `frontend/src/components/UploadPanel.js` `[REMOVED — see "Local-script migration" above; replaced by SourceInfo.js, a static display with no interactive upload]` | Same file location/name T12 specifies, `.js` instead of `.jsx` (no JSX without a bundler). Logic (`isXlsxFile`, `describeUploadError`, `handleFileSelected`, `renderStatus`) is deliberately DOM-free so it's unit-testable under Node; only `mountUploadPanel` touches real DOM APIs, and it hasn't been exercised by an automated test here (no jsdom) — see "what could not be verified" below. |
 | React state/store (context, Redux, etc.) | Hand-rolled pub-sub singleton (`getState`/`setState`/`subscribe`) | `frontend/src/state/dashboardState.js` | Fulfills the same role T12 describes — "the single source of truth the rest of the frontend reads from" — without a framework underneath. |
 
-**Bug found and fixed via cross-implementation testing (not a deviation, a genuine fix):** the backend's `Request.headers` was a plain case-sensitive dict. `curl` sends `Content-Type`; Node's `fetch`/undici sends `content-type` — a lookup hardcoded to one casing silently breaks for the other. Caught by scripting a real upload through the frontend's own `uploadFile`/`handleFileSelected` against a live backend server (not just curl, and not just mocked-fetch unit tests) and getting an unexpected "no file found" error. Fixed by normalizing all header keys to lowercase in `backend/app.py`'s `Request` construction; documented as a required convention (`request.headers.get("content-type")`, not `"Content-Type"`) in `Request`'s docstring. All 115 backend tests still passed after the fix, and both curl and Node `fetch` were re-verified working afterward.
+**Bug found and fixed via cross-implementation testing (not a deviation, a genuine fix):** the backend's `Request.headers` was a plain case-sensitive dict. `curl` sends `Content-Type`; Node's `fetch`/undici sends `content-type` — a lookup hardcoded to one casing silently breaks for the other. Caught by scripting a real upload through the frontend's own `uploadFile`/`handleFileSelected` against a live backend server (not just curl, and not just mocked-fetch unit tests) and getting an unexpected "no file found" error. Fixed by normalizing all header keys to lowercase in `backend/app.py`'s `Request` construction (`[HISTORICAL — backend/app.py no longer exists; this fix and the HTTP-layer bug it addressed are both moot post-migration]`); documented as a required convention (`request.headers.get("content-type")`, not `"Content-Type"`) in `Request`'s docstring. All 115 backend tests still passed after the fix, and both curl and Node `fetch` were re-verified working afterward.
 
 ## T13 — KPI summary component
 
@@ -112,10 +240,12 @@ fixed; the component code itself was correct. All 11 tests pass now.
 |---|---|---|---|
 | React page component (`Dashboard.jsx`) assembling child components | Plain JS module (`mountDashboard`) with dependency-injected composition | `frontend/src/pages/Dashboard.js` | Unlike T12–T17 (where the *logic* was DOM-free by design and only trivial wiring was left unverified), this ticket's acceptance criteria are inherently about DOM composition itself — what's present, in what order. `computeVisibleSectionIds` needs no DOM at all; `mountDashboard` takes injectable `sections`/`ensureSlot`/`getStateImpl`/`subscribeImpl` (same DI pattern as `handleFileSelected`) so tests verify the real decision/ordering/exactly-once-mounting logic against fakes, rather than leaving composition entirely unverified. |
 
-Wired into the actual served page: `frontend/index.html` gained a
-`<div id="dashboard-root">`, and `frontend/src/app.js` now calls
-`mountDashboard(...)` alongside its existing T1 health check (kept
-intact so its own tests still pass unchanged).
+Wired into the actual served page at the time: `frontend/index.html`
+gained a `<div id="dashboard-root">`, and `frontend/src/app.js` now
+called `mountDashboard(...)` alongside its existing T1 health check.
+`[HISTORICAL — both files are removed; the generated HTML's bootstrap
+script, built by backend/local/html_generator.py, does the equivalent
+wiring now — see "Local-script migration" above]`
 
 **Considered and rejected:** a hand-rolled "fake DOM" object for a more
 end-to-end manual check, the way earlier tickets scripted real uploads
@@ -139,16 +269,20 @@ filter dropdown options must come from the *full* dataset, but a
 filtered `/dashboard` response's own `breakdowns` are narrower than
 that (they respect the active filters too, per T8). `dashboardState.js`
 now tracks `filterOptions` separately from `payload`, refreshed only on
-a fresh upload (`UploadPanel.js`, always unfiltered) and left untouched
-by a filtered re-fetch (`FilterBar.js`) — verified directly in both the
-unit tests and the manual end-to-end check below (filtering to one
+a fresh upload (`UploadPanel.js`, always unfiltered — `[HISTORICAL:
+UploadPanel.js is removed; the current equivalent is the generated
+page's bootstrap script, which populates `filterOptions` from the
+initial unfiltered payload exactly once, at load — see "Local-script
+migration" above]`) and left untouched by a filtered re-fetch
+(`FilterBar.js`) — verified directly in both the unit tests and the
+manual end-to-end check below (filtering to one
 manager doesn't shrink the other manager out of the dropdown).
 
 ## T20 — CSV export wiring (frontend)
 
 | Spec'd | Used instead | Where | Why it's a contained swap |
 |---|---|---|---|
-| Export button wired into `AtRiskTable.jsx` | Same, in `AtRiskTable.js` | `frontend/src/components/AtRiskTable.js`, `frontend/src/api/client.js` | `exportAtRiskCsv` takes injectable `fetchAtRiskExportImpl`/`triggerDownloadImpl` — the ticket's own acceptance criterion literally asks for "verified via mocked fetch and download trigger in tests," which this satisfies directly. Only the real `document.createElement("a")`/`.click()` browser-download mechanics in the default `triggerBrowserDownload` are unverified. |
+| Export button wired into `AtRiskTable.jsx` | Same, in `AtRiskTable.js` | `frontend/src/components/AtRiskTable.js`, `frontend/src/api/client.js` `[HISTORICAL — client.js is removed; CSV export now builds the CSV locally via frontend/src/aggregation.js's atRiskRowsToCsv, no fetch involved — see "Local-script migration" above]` | `exportAtRiskCsv` took injectable `fetchAtRiskExportImpl`/`triggerDownloadImpl` at the time — the ticket's own acceptance criterion literally asked for "verified via mocked fetch and download trigger in tests," which this satisfied. The DI pattern carried forward unchanged into the current `buildCsvImpl`/`triggerDownloadImpl` shape; only the data source changed. `triggerBrowserDownload`'s real `document.createElement("a")`/`.click()` mechanics remain unverified by an automated test, now as then. |
 
 Also factored the filter → query-string mapping (previously
 duplicated between `fetchDashboard` and `FilterBar.buildQueryParams`)
@@ -162,7 +296,7 @@ adding a third copy of the same mapping.
 |---|---|---|---|
 | React component (`DataQualityNotice.jsx`) | Plain JS module, same DOM-free-logic/thin-wrapper split as T12–T20 | `frontend/src/components/DataQualityNotice.js` | `buildDataQualityViewModel`/`renderDataQualityNoticeHtml` are unit-tested; only `mountDataQualityNotice`'s dismiss-button click handling is unverified. |
 
-**First real stylesheet in the project.** Every prior ticket's "styling" was semantic class names with nothing behind them — fine when the acceptance criteria were about logic/data, but T21 explicitly requires validation errors and generic errors to be *visually* distinguishable, which genuinely needs CSS. Added `frontend/style.css` (linked from `index.html`; `dev_server.js` already served `.css` correctly from T1) with distinct styling for `.upload-status-error-validation` (persistent banner) vs `.upload-status-error-generic` (toast-like pill), plus basic styling for the new data-quality notice.
+**First real stylesheet in the project.** Every prior ticket's "styling" was semantic class names with nothing behind them — fine when the acceptance criteria were about logic/data, but T21 explicitly requires validation errors and generic errors to be *visually* distinguishable, which genuinely needs CSS. Added `frontend/style.css` (at the time, linked from `index.html`; `dev_server.js` served `.css` correctly from T1 — `[HISTORICAL: both files are removed; style.css is now inlined directly into the generated HTML by backend/local/html_generator.py]`) with distinct styling for `.upload-status-error-validation` (persistent banner) vs `.upload-status-error-generic` (toast-like pill), plus basic styling for the new data-quality notice.
 
 ## T22 — End-to-end test suite with synthetic fixtures
 
@@ -195,15 +329,28 @@ computation was right.)
 a real Chrome binary (cached by `puppeteer`, under
 `~/.cache/puppeteer/chrome/`) and the globally-installed `playwright`
 npm package, together capable of real browser automation — something
-not available (or not investigated) for any earlier ticket. Used them
-to build `frontend/tests/e2e/dashboard.e2e.test.js`, which drives an
-actual Chrome instance against the real backend (as a subprocess) and
-the real `dev_server.js` (also a subprocess), covering exactly what
-the ticket asks for: the malformed fixture surfacing T21's data-quality
-notice, the no-amount fixture surfacing T13/T14's revenue-unavailable
-states, and a filter change (T19) narrowing the real rendered at-risk
-table (T16) — plus one more check T18 never had real-DOM coverage for:
-the initial page load rendering only the upload panel. All 4 pass
+not available (or not investigated) for any earlier ticket. Used them,
+at the time, to build `frontend/tests/e2e/dashboard.e2e.test.js`, which
+drove an actual Chrome instance against the real backend (as a
+subprocess) and the real `dev_server.js` (also a subprocess), covering
+exactly what the ticket asked for: the malformed fixture surfacing
+T21's data-quality notice, the no-amount fixture surfacing T13/T14's
+revenue-unavailable states, and a filter change (T19) narrowing the
+real rendered at-risk table (T16) — plus one more check T18 never had
+real-DOM coverage for: the initial page load rendering only the upload
+panel. All 4 pass
+
+`[HISTORICAL, entirely: this describes the e2e suite's original
+HTTP-era design. The backend/frontend-server/upload-panel setup
+described in this paragraph no longer exists — see "Local-script
+migration" above. The suite was substantially rewritten to run the
+real `run.py` as a subprocess and open the real generated `file://`
+HTML directly, with 12 tests as of the current codebase (filtering,
+sorting, CSV export, dismissing the data-quality notice, and more —
+drag-and-drop was removed rather than adapted, since there's no upload
+UI left to drag a file onto). The rest of this T22 section below is
+kept for historical record of the original 4-test suite's reasoning
+and discovery-path logic, which the rewrite reused unchanged.]`
 consistently.
 
 This is the first ticket to close the "could not be verified in this
@@ -254,52 +401,63 @@ sandbox's specific paths.
   only the underlying transport/framework changes when FastAPI/Vite
   become available.
 
+  `[SUPERSEDED — this prediction assumed the eventual swap would be
+  FastAPI/Vite becoming available, per this file's original no-network
+  framing. What actually happened was a deliberate architecture change
+  in the opposite direction — HTTP removed entirely in favor of a local
+  script (see "Local-script migration" above) — not a framework
+  swap-in. Kept here as the original (incorrect, in hindsight)
+  prediction, for an honest record of the reasoning at the time.]`
+
 ## What could not be verified in this sandbox
 
-**Update (post-implementation review):** the entries in prior versions
-of this section assumed no browser was available and relied entirely
-on dependency-injected unit tests plus manual scripting against a live
-backend. That assumption turned out to be wrong — this sandbox has a
-real Chrome binary (cached by `puppeteer`) and the `playwright` npm
-package, usable together (see `frontend/tests/e2e/dashboard.e2e.test.js`'s
-header comment for the discovery paths, which are specific to this
-sandbox and not guaranteed to exist elsewhere this project might run).
+**Update (local-script migration):** the real-browser e2e suite
+(`frontend/tests/e2e/dashboard.e2e.test.js`) now runs the actual
+`run.py` as a subprocess (exactly as `run.bat` would) and drives a real
+Chrome instance against the actual generated `file://` HTML — closer
+to the true end-user experience than the previous two-server setup
+ever was, since there's no dev-only proxy/harness standing in for
+anything anymore. As of the current test suite, this confirms, via a
+real generated file opened with no mocks or fakes:
 
-As of the current test suite, real-browser e2e coverage confirms, via
-an actual running backend + frontend + Chrome instance rather than
-mocks or fakes:
-
-- The dashboard's empty state renders only the upload panel; a
-  successful upload transitions it to the full populated dashboard
-  (T18's composition logic — previously only verified via fake DOM
-  slots).
-- File upload via both the file-picker input and a real drag-and-drop
-  `DragEvent` dispatched on the dropzone (T12).
+- The dashboard is fully populated on first paint, with zero network
+  requests — confirmed by directly counting every request the page
+  makes (exactly one: the initial `file://` document load).
+- The malformed fixture surfaces the data-quality notice with the
+  correct real skipped-row counts; dismissing it hides it.
+- The no-amount-column fixture surfaces revenue-unavailable placeholders
+  in both the KPI summary and the revenue trend chart.
+- The manager, coach, discipline, and date-range filters each narrow
+  the at-risk table via a real `<select>`/`<input>` change event —
+  with a second request-count assertion confirming the recompute is
+  genuinely local (still exactly one request total, the same as before
+  the filter was touched).
 - Clicking an at-risk table column header sorts it, ascending then
-  descending on a second click (T16).
-- The CSV export button triggers a real browser download with correct
-  CSV content (T20).
-- Dismissing the data-quality notice hides it (T21).
-- The manager, coach, discipline, and date-range filter inputs each
-  narrow the at-risk table via a real `<select>`/`<input>` change
-  event against a live, filtered backend response (T19).
-- Revenue-unavailable placeholders render correctly in both the KPI
-  summary and the revenue trend chart for a real no-amount-column
-  upload (T13/T14).
-- The data-quality notice renders with the correct real skipped-row
-  counts, computed by the real backend (T21).
+  descending on a second click.
+- The CSV export button triggers a real browser download with correct,
+  correctly-escaped CSV content.
+- Running `run.py` twice in sequence (a second, different input file)
+  produces a new dashboard reflecting the new data, with the delta
+  callout showing a real comparison against the first run's file,
+  rotated to `previous.xlsx` — the actual "change the input and
+  re-run" workflow this architecture replaced live upload with.
+
+**Removed, not just unverified**: the drag-and-drop live-upload
+scenario the previous version of this section covered no longer
+applies at all — there's no upload UI anymore (see the "Local-script
+migration" section above for why).
 
 What genuinely remains unverified: every populated-dashboard e2e test
-above mounts all ten dashboard sections at once, so
+above mounts all dashboard sections at once, so
 `StatusBreakdownChart`'s and `DimensionBreakdownChart`'s mount
 functions do run, successfully, in a real browser during each of those
 tests (nothing crashes) — but no test specifically asserts their
 rendered bar/percentage content, the way the at-risk table's and KPI
 summary's content is asserted. And separately, no test checks the
 *visual* appearance (as opposed to the structural class names) of the
-CSS added for T21 — e.g. that the validation-error banner and the
-generic-error pill actually look distinct to a human, not just that
-they carry different class names. That would need screenshot/visual-
-regression tooling, which is out of scope here. A follow-up pass could
-close both the same way the rest of this section's gaps were closed,
-now that the tooling is known to exist.
+CSS — e.g. that the validation-error banner and the generic-error pill
+actually look distinct to a human, not just that they carry different
+class names. That would need screenshot/visual-regression tooling,
+which is out of scope here. A follow-up pass could close both the same
+way the rest of this section's gaps were closed, now that the tooling
+is known to exist.

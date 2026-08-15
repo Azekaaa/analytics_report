@@ -1,53 +1,56 @@
-// FilterBar — T19.
+// FilterBar — T19, adapted for the local-script migration.
 //
 // DEVIATION (see /DEVIATIONS.md): `.js` instead of `.jsx`, same
 // DOM-free-logic/thin-wrapper split as T12–T18.
 //
-// On any filter change, re-fetches `/dashboard` with the new query
-// params and merges the result into the shared app-state container
-// (T12) — since KpiSummary/trend charts/breakdown charts/AtRiskTable/
-// DeltaCallout all read from that same state, they update automatically
-// with no per-component filter logic, per the ticket's own description.
+// LOCAL-SCRIPT MIGRATION: on any filter change, this used to re-fetch
+// `/dashboard` with new query params. There's no server now — it
+// synchronously recomputes the dashboard via
+// `frontend/src/aggregation.js` (a JS port of the same backend logic)
+// against the raw processed rows embedded in the page, and merges the
+// result into shared app state (T12) exactly as before — since
+// KpiSummary/trend charts/breakdown charts/AtRiskTable/DeltaCallout all
+// read from that same state, they update automatically with no
+// per-component filter logic, unchanged from the original design.
 //
-// SECURITY FIX (code review follow-up): dropdown option values
-// (manager/coach/discipline names) come straight from the uploaded
-// .xlsx file and are now escaped via `escapeHtml` before being placed
-// in both the `value` attribute and the visible option text.
+// SECURITY FIX (code review follow-up, predates this migration):
+// dropdown option values (manager/coach/discipline names) come
+// straight from the processed .xlsx file and are escaped via
+// `escapeHtml` before being placed in both the `value` attribute and
+// the visible option text.
 
-import { fetchDashboard } from "../api/client.js";
-import { DEFAULT_FILTERS, getState, setState, subscribe } from "../state/dashboardState.js";
+import { recomputeDashboard } from "../aggregation.js";
+import { DEFAULT_FILTERS, getRawData, getState, setState, subscribe } from "../state/dashboardState.js";
 import { escapeHtml } from "../utils/html.js";
 
-// Pure: maps the UI-facing filters object to the query-param shape
-// (this is exactly what `fetchDashboard` builds a URL from — exposed
-// separately so it's directly testable, per the ticket's acceptance
-// criterion "emits correct query params on interaction").
-export function buildQueryParams(filters) {
-  const params = {};
-  if (filters.manager) params.manager = filters.manager;
-  if (filters.coach) params.coach = filters.coach;
-  if (filters.discipline) params.discipline = filters.discipline;
-  if (filters.dateFrom) params.date_from = filters.dateFrom;
-  if (filters.dateTo) params.date_to = filters.dateTo;
-  return params;
+// Recomputes the dashboard payload locally from the embedded raw rows
+// — the default implementation `applyFilterChange` uses. A separate,
+// named function (rather than inlining this in `applyFilterChange`) so
+// tests can inject a fake in its place via `deps` without needing to
+// populate `getRawData()` first.
+export function recomputeFromRawData(filters) {
+  const raw = getRawData();
+  return recomputeDashboard(raw.rows, raw.previousRows, raw.cleaningReport, raw.today, filters);
 }
 
 // Core filter-change flow, independent of which input triggered it.
-// `deps` exists so tests can inject a mocked `fetchDashboardImpl`/
-// `setStateImpl` instead of hitting the real network or real store —
-// same DI pattern as `handleFileSelected` (T12).
+// `deps` exists so tests can inject a mocked `recomputeDashboardImpl`/
+// `setStateImpl` instead of touching the real embedded data or the
+// real store — same DI pattern as `handleFileSelected` (T12). Kept
+// `async` even though the local recompute is synchronous, so callers
+// and existing call sites don't need to change shape.
 export async function applyFilterChange(newFilters, deps = {}) {
-  const fetchDashboardImpl = deps.fetchDashboardImpl || fetchDashboard;
+  const recomputeDashboardImpl = deps.recomputeDashboardImpl || recomputeFromRawData;
   const setStateImpl = deps.setStateImpl || setState;
 
   setStateImpl({ status: "loading", error: null, activeFilters: newFilters });
 
   try {
-    const payload = await fetchDashboardImpl(newFilters);
+    const payload = await recomputeDashboardImpl(newFilters);
     // Deliberately does NOT touch `filterOptions` — a filtered
-    // /dashboard response's breakdowns are narrower than the full
-    // dataset, and the dropdowns must keep offering every option, not
-    // just the ones still present after filtering.
+    // recompute's breakdowns are narrower than the full dataset, and
+    // the dropdowns must keep offering every option, not just the
+    // ones still present after filtering.
     setStateImpl({ status: "loaded", payload, error: null, activeFilters: newFilters });
   } catch (error) {
     setStateImpl({

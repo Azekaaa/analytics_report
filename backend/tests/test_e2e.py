@@ -1,10 +1,18 @@
-"""Backend end-to-end test suite — T22.
+"""Backend end-to-end test suite.
 
-Validates the full pipeline (upload -> parse -> clean -> cancellation ->
-renewal -> status -> aggregate -> at-risk -> delta) against synthetic
-`.xlsx` fixtures, via the real `/upload` HTTP endpoint on a live server
-(same pattern as T10's/T11's integration tests), asserting the FULL
-response payload against hand-computed expected values.
+Validates the full pipeline (parse -> clean -> cancellation -> renewal
+-> status -> aggregate -> at-risk -> delta) against synthetic `.xlsx`
+fixtures, asserting the FULL payload against hand-computed expected
+values.
+
+LOCAL-SCRIPT MIGRATION: originally exercised via the real `/upload`
+HTTP endpoint on a live server. There's no HTTP layer anymore —
+`backend.api.pipeline`'s `process_upload_bytes`/`build_dashboard_payload`
+are called directly, which is exactly what `backend/local/run.py` does
+internally too (see `test_local_run.py` for coverage of that
+orchestration layer itself — this suite stays focused on pipeline
+*correctness* against hand-computed fixtures, unchanged in that
+respect by the migration).
 
 ======================================================================
 ASSUMPTIONS THIS SUITE DEPENDS ON (per SPEC.md §10 — provisional until
@@ -39,14 +47,9 @@ updating once real data is available.
 from __future__ import annotations
 
 import datetime as dt
-import json
-import tempfile
-import threading
 import unittest
-import urllib.request
-from pathlib import Path
 
-from backend.app import create_server
+from backend.api.pipeline import build_dashboard_payload, process_upload_bytes
 from backend.tests.fixtures.xlsx_builder import build_xlsx
 
 TODAY = dt.date(2024, 3, 15)
@@ -62,43 +65,15 @@ HEADERS_WITH_AMOUNT_AND_STATUS = HEADERS_WITH_AMOUNT + ["Статус"]
 
 
 class EndToEndFixtureTest(unittest.TestCase):
-    """Each test method spins its own server + temp data dir, so
-    fixtures never interact with each other's "previous upload" state.
+    """Each fixture is entirely self-contained (a single `_upload` call,
+    no shared state) — none of them test day-over-day delta behavior
+    across two sequential uploads, so no storage/tempdir is needed at
+    all (that orchestration is covered separately in `test_local_run.py`).
     """
 
-    def setUp(self) -> None:
-        self._tmp_dir_ctx = tempfile.TemporaryDirectory()
-        self.data_dir = Path(self._tmp_dir_ctx.name)
-        self.server = create_server(port=0, data_dir=self.data_dir, today=TODAY)
-        self.port = self.server.server_address[1]
-        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
-        self.thread.start()
-
-    def tearDown(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
-        self._tmp_dir_ctx.cleanup()
-
     def _upload(self, xlsx_bytes: bytes) -> dict:
-        boundary = "----E2EBoundary"
-        body = (
-            f"--{boundary}\r\n".encode()
-            + b'Content-Disposition: form-data; name="file"; filename="sample.xlsx"\r\n'
-            + b"Content-Type: application/octet-stream\r\n\r\n"
-            + xlsx_bytes
-            + b"\r\n"
-            + f"--{boundary}--\r\n".encode()
-        )
-        request = urllib.request.Request(
-            f"http://127.0.0.1:{self.port}/upload",
-            data=body,
-            method="POST",
-            headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        )
-        with urllib.request.urlopen(request, timeout=5) as response:
-            self.assertEqual(response.status, 200)
-            return json.loads(response.read().decode("utf-8"))
+        processed_rows, cleaning_report = process_upload_bytes(xlsx_bytes, today=TODAY)
+        return build_dashboard_payload(processed_rows, cleaning_report, previous_processed_rows=None, today=TODAY)
 
     # --- Fixture 1: normal renewal + concurrent/overlapping subscription --
     #
